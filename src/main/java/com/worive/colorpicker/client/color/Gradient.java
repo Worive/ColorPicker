@@ -19,7 +19,7 @@ public final class Gradient {
     private final ItemStack[] inputs = new ItemStack[SLOTS];
     private final List<List<BlockColors.Entry>> alternatives = new ArrayList<>(SLOTS);
     private final int[] selected = new int[SLOTS];
-    private final int[] manualRanks = new int[SLOTS];
+    private final ItemStack[] manualChoices = new ItemStack[SLOTS];
     private boolean dirty = true;
     private int lastFilters;
     private long lastRevision = -1;
@@ -53,7 +53,7 @@ public final class Gradient {
             return false;
         }
         selected[i] = next;
-        manualRanks[i] = next;
+        manualChoices[i] = output(i);
         return true;
     }
 
@@ -74,7 +74,7 @@ public final class Gradient {
             return;
         }
         if (dirty) {
-            Arrays.fill(manualRanks, -1);
+            Arrays.fill(manualChoices, null);
         }
         for (int i = 0; i < SLOTS; i++) {
             alternatives.set(i, Collections.emptyList());
@@ -119,8 +119,9 @@ public final class Gradient {
         // Score each suffix so a runner-up can avoid repeats on either side of its slot.
         for (int i = SLOTS - 1; i >= 0; i--) {
             List<BlockColors.Entry> candidates = alternatives.get(i);
-            selected[i] = Math.min(Math.max(manualRanks[i], 0), candidates.size() - 1);
-            ItemStack[] options = manualRanks[i] < 0 && candidates.size() > 1
+            int manualRank = manualRank(i, candidates);
+            selected[i] = candidates.isEmpty() ? -1 : Math.max(manualRank, 0);
+            ItemStack[] options = manualRank < 0 && candidates.size() > 1
                 ? new ItemStack[] { output(i), candidates.get(1).stack }
                 : new ItemStack[] { output(i) };
 
@@ -149,6 +150,18 @@ public final class Gradient {
             }
             choice = nextChoices[i][choice];
         }
+    }
+
+    private int manualRank(int slot, List<BlockColors.Entry> candidates) {
+        ItemStack manual = manualChoices[slot];
+        if (manual != null) {
+            for (int i = 0; i < candidates.size(); i++) {
+                if (same(manual, candidates.get(i).stack)) {
+                    return i;
+                }
+            }
+        }
+        return -1;
     }
 
     private static double[] interpolate(double[] from, double[] to, double progress) {

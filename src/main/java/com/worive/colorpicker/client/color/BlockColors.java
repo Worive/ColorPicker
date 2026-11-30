@@ -1,15 +1,20 @@
 package com.worive.colorpicker.client.color;
 
-import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.Deque;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.PriorityQueue;
+import java.util.Queue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import net.minecraft.block.Block;
 import net.minecraft.block.BlockFalling;
@@ -23,6 +28,7 @@ import net.minecraft.item.ItemBlock;
 import net.minecraft.item.ItemDoor;
 import net.minecraft.item.ItemReed;
 import net.minecraft.item.ItemStack;
+import net.minecraft.world.IBlockAccess;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -44,35 +50,56 @@ public final class BlockColors implements IResourceManagerReloadListener {
         | NO_FALLING
         | TexturePattern.FILTERS;
     private static final Logger LOG = LogManager.getLogger("ColorPicker");
+    // Forge 1.7.10 sends net.minecraft loggers to latest.log.
+    private static final Logger INDEX_LOG = LogManager.getLogger("net.minecraft.ColorPicker");
     private static final Comparator<Entry> ENTRY_ORDER = Comparator.comparing((Entry entry) -> entry.id)
-        .thenComparingInt(entry -> entry.stack.getItemDamage());
-    private static final Comparator<Match> MATCH_ORDER = Comparator.comparingDouble((Match match) -> match.distance)
-        .thenComparing(match -> match.entry, ENTRY_ORDER)
-        .thenComparingInt(match -> match.order);
+        .thenComparingInt(entry -> entry.stack.getItemDamage())
+        .thenComparingInt(entry -> entry.indexOrder);
+    private static final Comparator<Match> MATCH_ORDER = Comparator
+        .comparingDouble((Match match) -> match.patternDistance)
+        .thenComparingDouble(match -> match.distance)
+        .thenComparing(match -> match.entry, ENTRY_ORDER);
     private static final int PENDING_VARIANT_LIMIT = 64;
+    private static final long INDEX_PROGRESS_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(15);
 
     private final Map<Item, List<Entry>> byItem = new IdentityHashMap<>();
     private final TextureColors textures = new TextureColors();
     private final BlockShapes shapes = new BlockShapes();
     private final List<Entry> entries = new ArrayList<>();
-    private final Deque<PendingVariant> pending = new ArrayDeque<>();
+    private final Executor assembler = Executors.newSingleThreadExecutor(task -> {
+        Thread thread = new Thread(task, "ColorPicker variant assembler");
+        thread.setDaemon(true);
+        thread.setPriority(Thread.MIN_PRIORITY);
+        return thread;
+    });
+    private Queue<CompletableFuture<Entry>> completed = new ConcurrentLinkedQueue<>();
+    private int pending;
+    private int nextVariantOrder;
     private Iterator<?> items;
     private Iterator<ItemStack> variants = Collections.emptyIterator();
     private Item indexingItem;
     private Block indexingBlock;
     private boolean indexed;
+    private long indexingStarted;
+    private long nextIndexProgress;
     private long revision;
+    private PatternSearch patternSearch;
 
     @Override
     public void onResourceManagerReload(IResourceManager manager) {
         resetEntries();
-        textures.clearCache();
+        textures.reload(manager);
     }
 
     /** Invalidates world-dependent variants and keeps decoded textures from the active resource pack. */
     public void resetWorldIndex() {
         resetEntries();
+        textures.setForeground(false);
         textures.cancelPending();
+    }
+
+    public void paceIndex() {
+        textures.setForeground(false);
     }
 
     private void resetEntries() {
@@ -83,8 +110,12 @@ public final class BlockColors implements IResourceManagerReloadListener {
         indexingItem = null;
         indexingBlock = null;
         entries.clear();
-        pending.clear();
+        // Old workers can finish safely without publishing results into the replacement index.
+        completed = new ConcurrentLinkedQueue<>();
+        pending = 0;
+        nextVariantOrder = 0;
         byItem.clear();
+        patternSearch = null;
     }
 
     public long revision() {
@@ -95,46 +126,110 @@ public final class BlockColors implements IResourceManagerReloadListener {
         return indexed;
     }
 
-    /** Advances the index on the client thread, checking the time allowance in nanoseconds between steps. */
-    public void advanceIndex(long budgetNanos) {
-        if (indexed) {
+    public boolean isSearchComplete(Sample reference) {
+        return indexed && (reference == null || (patternSearch != null && patternSearch.matches(reference)
+            && patternSearch.scores.size() == entries.size()));
+    }
+
+    /** Advances visible searches within a shared client-thread budget. Pass null for color searches alone. */
+    public void advanceIndex(long budgetNanos, Sample reference) {
+        textures.setForeground(true);
+        processIndex(budgetNanos, reference);
+    }
+
+    public void warmIndex(long budgetNanos) {
+        textures.setForeground(false);
+        processIndex(budgetNanos, null);
+    }
+
+    private void processIndex(long budgetNanos, Sample reference) {
+        boolean comparePatterns = reference != null && reference.hasPattern();
+        if (comparePatterns) {
+            if (patternSearch == null || !patternSearch.matches(reference)) {
+                patternSearch = new PatternSearch(reference);
+            }
+        }
+        if (isSearchComplete(reference)) {
             return;
         }
-        if (items == null) {
+        if (!indexed && items == null) {
+            indexingStarted = System.nanoTime();
+            nextIndexProgress = indexingStarted + INDEX_PROGRESS_INTERVAL_NANOS;
             items = Item.itemRegistry.iterator();
+            INDEX_LOG.info("[ColorPicker] Started indexing block colors and texture patterns");
         }
+        int oldEntries = entries.size();
+        int oldScores = comparePatterns ? patternSearch.scores.size() : 0;
+        boolean wasIndexed = indexed;
         long start = System.nanoTime();
         do {
-            if (!indexNext()) {
-                return;
+            boolean worked = comparePatterns && patternSearch.advance();
+            if (!indexed && (!worked || System.nanoTime() - start < budgetNanos)) {
+                worked |= indexNext();
+            }
+            if (!worked) {
+                break;
             }
         } while (System.nanoTime() - start < budgetNanos);
+        if (oldEntries != entries.size() || wasIndexed != indexed
+            || (comparePatterns && oldScores != patternSearch.scores.size())) {
+            revision++;
+        }
+        if (!indexed && start - nextIndexProgress >= 0) {
+            INDEX_LOG.info(
+                "[ColorPicker] Still indexing block colors and texture patterns after {} s ({} variants ready, {} queued)",
+                TimeUnit.NANOSECONDS.toSeconds(start - indexingStarted),
+                entries.size(),
+                pending);
+            nextIndexProgress = start + INDEX_PROGRESS_INTERVAL_NANOS;
+        }
     }
 
     List<Entry> closest(double[] lab, int filter, int limit) {
-        return closest(lab, filter, limit, Double.POSITIVE_INFINITY);
+        return closest(lab, filter, limit, Double.POSITIVE_INFINITY, null, Double.POSITIVE_INFINITY);
     }
 
-    /** Returns matching blocks ordered by squared Oklab distance, or an empty list while indexing. */
-    public List<Entry> closest(int rgb, int filter, int limit, double maxDistanceSquared) {
-        return closest(ColorMath.lab(rgb), filter, limit, maxDistanceSquared);
+    /**
+     * Returns matches among the variants discovered so far within the squared Oklab tolerance.
+     * A block sample filters by mean face pattern distance and ranks by pattern before color.
+     * Pattern distance ranges from zero (identical layout) to one. Pass a null sample to rank by color alone.
+     */
+    public List<Entry> closest(int rgb, int filter, int limit, double maxDistanceSquared, Sample reference,
+        double maxPatternDistance) {
+        return closest(ColorMath.lab(rgb), filter, limit, maxDistanceSquared, reference, maxPatternDistance);
     }
 
-    private List<Entry> closest(double[] lab, int filter, int limit, double maxDistanceSquared) {
-        if (!indexed) {
-            return Collections.emptyList();
+    private List<Entry> closest(double[] lab, int filter, int limit, double maxDistanceSquared, Sample reference,
+        double maxPatternDistance) {
+        int available = entries.size();
+        if (reference != null) {
+            if (patternSearch == null || !patternSearch.matches(reference)) {
+                return Collections.emptyList();
+            }
+            available = patternSearch.scores.size();
         }
         PriorityQueue<Match> nearest = new PriorityQueue<>(limit, MATCH_ORDER.reversed());
-        int order = 0;
-        for (Entry entry : entries) {
+        for (int i = 0; i < available; i++) {
+            Entry entry = entries.get(i);
             if ((entry.flags & filter) != filter) {
                 continue;
             }
             double distance = ColorMath.distance(entry.lab, lab);
-            if (distance > maxDistanceSquared || (nearest.size() == limit && distance > nearest.peek().distance)) {
+            if (distance > maxDistanceSquared) {
                 continue;
             }
-            nearest.add(new Match(entry, distance, order++));
+            double patternDistance = reference == null ? 0 : patternSearch.scores.get(i);
+            if (patternDistance > maxPatternDistance) {
+                continue;
+            }
+            if (nearest.size() == limit) {
+                Match worst = nearest.peek();
+                if (patternDistance > worst.patternDistance
+                    || (patternDistance == worst.patternDistance && distance > worst.distance)) {
+                    continue;
+                }
+            }
+            nearest.add(new Match(entry, distance, patternDistance));
             if (nearest.size() > limit) {
                 nearest.remove();
             }
@@ -147,12 +242,14 @@ public final class BlockColors implements IResourceManagerReloadListener {
         return result;
     }
 
-    public Integer sample(ItemStack stack) {
+    /** Samples a block or item texture, returning null when no color can be read. */
+    public Sample sample(ItemStack stack) {
         Entry block = sampleBlock(stack);
         if (block != null) {
-            return block.rgb;
+            return new Sample(block.rgb, block.signatures);
         }
-        return textures.sampleItem(stack);
+        Integer rgb = textures.sampleItem(stack);
+        return rgb == null ? null : new Sample(rgb, null);
     }
 
     Entry sampleBlock(ItemStack stack) {
@@ -168,49 +265,56 @@ public final class BlockColors implements IResourceManagerReloadListener {
         }
         Block block = blockFor(item);
         if (block != null && block != Blocks.air) {
-            return readBlock(single(stack), block, item.getMetadata(stack.getItemDamage()));
+            Entry sampled = readBlock(single(stack), block, item.getMetadata(stack.getItemDamage()));
+            if (sampled != null) {
+                byItem.computeIfAbsent(item, ignored -> new ArrayList<>())
+                    .add(sampled);
+            }
+            return sampled;
         }
         return null;
     }
 
-    public Integer sample(Block block, int metadata, int tint) {
-        TextureColors.Faces faces = textures.faces(block, metadata, tint);
-        return faces == null ? null : faces.rgb;
+    /** Samples the placed block's face textures, returning null when none can be read. */
+    public Sample sample(IBlockAccess world, int x, int y, int z) {
+        Block block = world.getBlock(x, y, z);
+        int tint = block.colorMultiplier(world, x, y, z);
+        TextureColors.Faces faces = null;
+        try {
+            faces = textures.worldFaces(block, world, x, y, z, tint);
+        } catch (RuntimeException failure) {
+            LOG.debug("Could not sample world textures for {}", Block.blockRegistry.getNameForObject(block), failure);
+        }
+        if (faces == null) {
+            faces = textures.faces(block, world.getBlockMetadata(x, y, z), tint);
+        }
+        return faces == null ? null : new Sample(faces.rgb, faces.signatures);
     }
 
     private boolean indexNext() {
-        PendingVariant next = pending.peekFirst();
-        if (next != null && next.faces.isReady()) {
-            pending.removeFirst();
+        CompletableFuture<Entry> next = completed.poll();
+        if (next != null) {
+            pending--;
             try {
-                Entry entry = readBlock(next.stack, next.block, next.metadata, next.faces.colors(next.tint));
+                Entry entry = next.join();
                 if (entry != null) {
                     entries.add(entry);
-                    byItem.computeIfAbsent(next.stack.getItem(), item -> new ArrayList<>())
+                    byItem.computeIfAbsent(entry.stack.getItem(), item -> new ArrayList<>())
                         .add(entry);
                 }
             } catch (RuntimeException failure) {
-                LOG.debug("Could not sample {}", Item.itemRegistry.getNameForObject(next.stack.getItem()), failure);
+                LOG.debug("Could not finish an indexed block variant", failure);
             }
             return true;
         }
-        if (pending.size() >= PENDING_VARIANT_LIMIT) {
+        if (pending >= PENDING_VARIANT_LIMIT) {
             return false;
         }
         if (variants.hasNext()) {
             ItemStack variant = variants.next();
             if (variant != null && variant.getItem() == indexingItem) {
                 try {
-                    ItemStack stack = single(variant);
-                    int metadata = indexingItem.getMetadata(stack.getItemDamage());
-                    int tint = indexingBlock.getRenderColor(metadata);
-                    pending.addLast(
-                        new PendingVariant(
-                            stack,
-                            indexingBlock,
-                            metadata,
-                            tint,
-                            textures.faceTextures(indexingBlock, metadata, true)));
+                    submitVariant(single(variant));
                 } catch (RuntimeException failure) {
                     LOG.debug("Could not sample {}", Item.itemRegistry.getNameForObject(indexingItem), failure);
                 }
@@ -218,7 +322,7 @@ public final class BlockColors implements IResourceManagerReloadListener {
             return true;
         }
         if (!items.hasNext()) {
-            if (next != null) {
+            if (pending != 0) {
                 return false;
             }
             indexed = true;
@@ -226,8 +330,11 @@ public final class BlockColors implements IResourceManagerReloadListener {
             variants = Collections.emptyIterator();
             indexingItem = null;
             indexingBlock = null;
-            revision++;
-            LOG.debug("Indexed {} block variants", entries.size());
+            long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - indexingStarted);
+            INDEX_LOG.info(
+                "[ColorPicker] Indexed {} block variants for color and texture patterns in {} ms",
+                entries.size(),
+                elapsedMillis);
             return false;
         }
         indexingItem = (Item) items.next();
@@ -253,6 +360,20 @@ public final class BlockColors implements IResourceManagerReloadListener {
         return true;
     }
 
+    private void submitVariant(ItemStack stack) {
+        int metadata = indexingItem.getMetadata(stack.getItemDamage());
+        int tint = indexingBlock.getRenderColor(metadata);
+        int flags = blockFlags(indexingBlock, metadata);
+        String id = Item.itemRegistry.getNameForObject(indexingItem);
+        int order = nextVariantOrder++;
+        TextureColors.FaceTextures faces = textures.faceTextures(indexingBlock, metadata, true);
+        Queue<CompletableFuture<Entry>> results = completed;
+        pending++;
+        CompletableFuture<Entry> job = faces.whenReady()
+            .thenApplyAsync(ignored -> finishVariant(stack, id, flags, order, faces.colors(tint)), assembler);
+        job.whenComplete((entry, failure) -> results.add(job));
+    }
+
     private static Block blockFor(Item item) {
         if (item instanceof ItemBlock) {
             return Block.getBlockFromItem(item);
@@ -270,13 +391,17 @@ public final class BlockColors implements IResourceManagerReloadListener {
     }
 
     private Entry readBlock(ItemStack stack, Block block, int metadata) {
-        return readBlock(stack, block, metadata, textures.faces(block, metadata, block.getRenderColor(metadata)));
+        TextureColors.Faces faces = textures.faces(block, metadata, block.getRenderColor(metadata));
+        return faces == null ? null
+            : finishVariant(
+                stack,
+                Item.itemRegistry.getNameForObject(stack.getItem()),
+                blockFlags(block, metadata),
+                0,
+                faces);
     }
 
-    private Entry readBlock(ItemStack stack, Block block, int metadata, TextureColors.Faces faces) {
-        if (faces == null) {
-            return null;
-        }
+    private int blockFlags(Block block, int metadata) {
         int flags = 0;
         if (BlockShapes.hasCollision(block)) {
             flags |= SOLID;
@@ -284,38 +409,69 @@ public final class BlockColors implements IResourceManagerReloadListener {
         if (shapes.fillsCube(block, metadata)) {
             flags |= FULL;
         }
-        if (faces.opaque && block.getRenderBlockPass() == 0) {
+        if (block.getRenderBlockPass() == 0) {
             flags |= OPAQUE;
-        }
-        if (faces.uniform) {
-            flags |= SAME_TEXTURE;
         }
         if (!block.hasTileEntity(metadata)) {
             flags |= NO_TILE_ENTITIES;
         }
-        if (faces.lowContrast) {
-            flags |= LOW_CONTRAST;
-        }
         if (!(block instanceof BlockFalling)) {
             flags |= NO_FALLING;
         }
-        return new Entry(stack, faces.rgb, flags | faces.pattern.bit);
+        return flags;
     }
 
-    private static final class PendingVariant {
+    private static Entry finishVariant(ItemStack stack, String id, int flags, int order, TextureColors.Faces faces) {
+        if (faces == null) {
+            return null;
+        }
+        if (!faces.opaque) {
+            flags &= ~OPAQUE;
+        }
+        if (faces.uniform) {
+            flags |= SAME_TEXTURE;
+        }
+        if (faces.lowContrast) {
+            flags |= LOW_CONTRAST;
+        }
+        return new Entry(stack, id, faces.rgb, flags | faces.pattern.bit, order, faces.signatures);
+    }
 
-        final ItemStack stack;
-        final Block block;
-        final int metadata;
-        final int tint;
-        final TextureColors.FaceTextures faces;
+    private final class PatternSearch {
 
-        PendingVariant(ItemStack stack, Block block, int metadata, int tint, TextureColors.FaceTextures faces) {
-            this.stack = stack;
-            this.block = block;
-            this.metadata = metadata;
-            this.tint = tint;
-            this.faces = faces;
+        private final Sample reference;
+        private final List<Double> scores = new ArrayList<>();
+
+        PatternSearch(Sample reference) {
+            this.reference = reference;
+        }
+
+        boolean matches(Sample sample) {
+            return sample == reference || Arrays.equals(reference.signatures, sample.signatures);
+        }
+
+        boolean advance() {
+            int next = scores.size();
+            if (next == entries.size()) {
+                return false;
+            }
+            scores.add(TextureSignature.distance(reference.signatures, entries.get(next).signatures));
+            return true;
+        }
+    }
+
+    public static final class Sample {
+
+        public final int rgb;
+        private final TextureSignature[] signatures;
+
+        private Sample(int rgb, TextureSignature[] signatures) {
+            this.rgb = rgb;
+            this.signatures = signatures;
+        }
+
+        public boolean hasPattern() {
+            return signatures != null;
         }
     }
 
@@ -326,13 +482,17 @@ public final class BlockColors implements IResourceManagerReloadListener {
         public final int rgb;
         private final String id;
         private final int flags;
+        private final int indexOrder;
+        private final TextureSignature[] signatures;
         final double[] lab;
 
-        Entry(ItemStack stack, int rgb, int flags) {
+        Entry(ItemStack stack, String id, int rgb, int flags, int indexOrder, TextureSignature[] signatures) {
             this.stack = stack;
             this.rgb = rgb;
-            this.id = Item.itemRegistry.getNameForObject(stack.getItem());
+            this.id = id;
             this.flags = flags;
+            this.indexOrder = indexOrder;
+            this.signatures = signatures;
             this.lab = ColorMath.lab(rgb);
         }
     }
@@ -341,12 +501,12 @@ public final class BlockColors implements IResourceManagerReloadListener {
 
         final Entry entry;
         final double distance;
-        final int order;
+        final double patternDistance;
 
-        Match(Entry entry, double distance, int order) {
+        Match(Entry entry, double distance, double patternDistance) {
             this.entry = entry;
             this.distance = distance;
-            this.order = order;
+            this.patternDistance = patternDistance;
         }
     }
 }

@@ -36,12 +36,10 @@ public enum TexturePattern {
     }
 
     static TexturePattern classify(BufferedImage image) {
-        int width = image.getWidth(), height = image.getHeight();
-        // Minecraft packs animated textures as a vertical strip of square frames.
-        int frameHeight = height % width == 0 ? width : height;
+        int frameHeight = frameHeight(image);
         TexturePattern pattern = SMOOTH;
-        for (int top = 0; top < height; top += frameHeight) {
-            TexturePattern frame = classifyFrame(image, top, width, frameHeight);
+        for (int top = 0; top < image.getHeight(); top += frameHeight) {
+            TexturePattern frame = classifyFrame(image, top, image.getWidth(), frameHeight);
             if (frame == OUTLINED) {
                 return frame;
             }
@@ -50,6 +48,11 @@ public enum TexturePattern {
             }
         }
         return pattern;
+    }
+
+    static int frameHeight(BufferedImage image) {
+        // Minecraft packs animated textures as a vertical strip of square frames.
+        return image.getHeight() % image.getWidth() == 0 ? image.getWidth() : image.getHeight();
     }
 
     private static TexturePattern classifyFrame(BufferedImage image, int top, int width, int height) {
@@ -233,7 +236,7 @@ public enum TexturePattern {
         return strongest;
     }
 
-    private static double contrast(int first, int second) {
+    static double contrast(int first, int second) {
         double opacityDifference = ((first >>> 24) - (second >>> 24)) / 255.0;
         double color = colorContrast(first, second);
         return Math.abs(color) > Math.abs(opacityDifference) ? color : opacityDifference;

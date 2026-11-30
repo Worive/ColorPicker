@@ -2,6 +2,9 @@ package com.worive.colorpicker.client.gui;
 
 import java.util.Locale;
 
+import net.minecraft.item.ItemStack;
+
+import com.worive.colorpicker.client.color.BlockColors.Sample;
 import com.worive.colorpicker.client.color.ColorMath;
 
 public final class PickerColor {
@@ -11,6 +14,8 @@ public final class PickerColor {
     private int rgb;
     private float hue, saturation, brightness;
     boolean hsbChannels;
+    Sample sample;
+    ItemStack sampledStack;
 
     public PickerColor() {
         setRgb(0x808080);
@@ -18,6 +23,17 @@ public final class PickerColor {
 
     int rgb() {
         return rgb;
+    }
+
+    void setSample(Sample result, ItemStack stack) {
+        sample = result;
+        sampledStack = stack == null ? null : stack.copy();
+        setRgb(result.rgb);
+    }
+
+    public void clearSample() {
+        sample = null;
+        sampledStack = null;
     }
 
     float hue() {

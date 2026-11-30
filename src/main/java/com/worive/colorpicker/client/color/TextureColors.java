@@ -1,57 +1,75 @@
 package com.worive.colorpicker.client.color;
 
 import java.awt.image.BufferedImage;
-import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
+import java.util.concurrent.locks.LockSupport;
+import java.util.function.IntFunction;
 
 import javax.imageio.ImageIO;
+import javax.imageio.ImageReader;
+import javax.imageio.stream.MemoryCacheImageInputStream;
 
 import net.minecraft.block.Block;
-import net.minecraft.client.Minecraft;
+import net.minecraft.client.resources.IResourceManager;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.util.IIcon;
 import net.minecraft.util.ResourceLocation;
-
-import org.apache.commons.io.IOUtils;
+import net.minecraft.world.IBlockAccess;
 
 final class TextureColors {
 
     private static final int FIRST_HORIZONTAL_SIDE = 2;
     private static final double CONTRAST_DISTANCE_SQUARED = 0.18 * 0.18;
     private static final CompletableFuture<PixelColor> MISSING = CompletableFuture.completedFuture(null);
+    private static final long MAX_BACKGROUND_PAUSE_NANOS = 50_000_000;
 
     private final Map<ResourceLocation, CompletableFuture<PixelColor>> textures = new HashMap<>();
+    private IResourceManager resources;
+    private volatile boolean foreground;
+    private volatile Thread worker;
     private final Executor decoder = Executors.newSingleThreadExecutor(task -> {
         Thread thread = new Thread(task, "ColorPicker texture decoder");
         thread.setDaemon(true);
         thread.setPriority(Thread.MIN_PRIORITY);
+        worker = thread;
         return thread;
     });
 
-    void clearCache() {
+    void setForeground(boolean active) {
+        if (foreground != active) {
+            foreground = active;
+            if (active) {
+                LockSupport.unpark(worker);
+            }
+        }
+    }
+
+    void reload(IResourceManager resources) {
         cancelPending();
         textures.clear();
+        this.resources = resources;
     }
 
     void cancelPending() {
         textures.values()
-            .removeIf(texture -> !texture.isDone() && texture.cancel(false));
+            .removeIf(future -> !future.isDone() && future.cancel(false));
     }
 
     Integer sampleItem(ItemStack stack) {
         Item item = stack.getItem();
         String folder = item.getSpriteNumber() == 0 ? "blocks" : "items";
         IIcon icon = item.getIconIndex(stack);
-        PixelColor pixel = texture(icon == null ? null : icon.getIconName(), folder, false).join();
+        PixelColor pixel = texture(texturePath(icon, folder), false).join();
         return pixel == null ? null : pixel.tint(item.getColorFromItemStack(stack, 0));
     }
 
@@ -59,29 +77,44 @@ final class TextureColors {
         return faceTextures(block, metadata, false).colors(tint);
     }
 
-    FaceTextures faceTextures(Block block, int metadata, boolean background) {
-        String[] names = new String[6];
-        List<CompletableFuture<PixelColor>> pixels = new ArrayList<>(names.length);
-        for (int side = 0; side < names.length; side++) {
-            IIcon icon = block.getIcon(side, metadata);
-            names[side] = icon == null ? null : icon.getIconName();
-            pixels.add(texture(names[side], "blocks", background));
-        }
-        return new FaceTextures(names, pixels);
+    Faces worldFaces(Block block, IBlockAccess world, int x, int y, int z, int tint) {
+        return faceTextures(side -> block.getIcon(world, x, y, z, side), false).colors(tint);
     }
 
-    private CompletableFuture<PixelColor> texture(String icon, String folder, boolean background) {
-        if (icon == null) {
-            return MISSING;
+    FaceTextures faceTextures(Block block, int metadata, boolean background) {
+        return faceTextures(side -> block.getIcon(side, metadata), background);
+    }
+
+    private FaceTextures faceTextures(IntFunction<IIcon> icons, boolean background) {
+        List<CompletableFuture<PixelColor>> pixels = new ArrayList<>(6);
+        for (int side = 0; side < 6; side++) {
+            pixels.add(texture(texturePath(icons.apply(side), "blocks"), background));
         }
-        ResourceLocation name = new ResourceLocation(icon);
-        ResourceLocation path = new ResourceLocation(
+        return new FaceTextures(pixels);
+    }
+
+    private static ResourceLocation texturePath(IIcon icon, String folder) {
+        String iconName = icon == null ? null : icon.getIconName();
+        if (iconName == null) {
+            return null;
+        }
+        ResourceLocation name = new ResourceLocation(iconName);
+        return new ResourceLocation(
             name.getResourceDomain(),
             "textures/" + folder + "/" + name.getResourcePath() + ".png");
+    }
+
+    private CompletableFuture<PixelColor> texture(ResourceLocation path, boolean background) {
+        if (path == null) {
+            return MISSING;
+        }
         CompletableFuture<PixelColor> cached = textures.get(path);
         if (cached != null) {
             // The eyedropper can sample while the decoder still has a queue.
-            return background || cached.isDone() ? cached : CompletableFuture.completedFuture(readTexture(path));
+            if (!background && !cached.isDone()) {
+                cached.complete(readTexture(path));
+            }
+            return cached;
         }
         cached = background ? decodeLater(path) : CompletableFuture.completedFuture(readTexture(path));
         textures.put(path, cached);
@@ -89,42 +122,78 @@ final class TextureColors {
     }
 
     private CompletableFuture<PixelColor> decodeLater(ResourceLocation path) {
-        byte[] png;
-        try (InputStream stream = openTexture(path)) {
-            // Resource packs can be reloaded or closed on the client thread.
-            png = IOUtils.toByteArray(stream);
+        InputStream resolved;
+        try {
+            // Resolve the resource on the client thread while the pack manager is stable.
+            resolved = openTexture(path);
         } catch (IOException missingTexture) {
-            return MISSING;
+            return CompletableFuture.completedFuture(null);
         }
-        return CompletableFuture.supplyAsync(() -> {
-            try {
-                return readTexture(new ByteArrayInputStream(png));
-            } catch (IOException invalidTexture) {
-                return null;
+        CompletableFuture<PixelColor> result = new CompletableFuture<>();
+        decoder.execute(() -> {
+            long started = System.nanoTime();
+            // The worker owns the stream even if the job was cancelled before it ran.
+            try (InputStream stream = resolved) {
+                if (result.isDone()) {
+                    return;
+                }
+                BufferedImage image = readImage(stream);
+                result.complete(image == null || result.isCancelled() ? null : readTexture(image, path));
+            } catch (IOException | RuntimeException invalidTexture) {
+                result.complete(null);
+            } catch (Error failure) {
+                // Release variants waiting on this decode before the executor replaces the failed worker.
+                result.completeExceptionally(failure);
+                throw failure;
             }
-        }, decoder);
+            if (!result.isCancelled()) {
+                paceBackgroundWork(started);
+            }
+        });
+        return result;
     }
 
-    private static InputStream openTexture(ResourceLocation path) throws IOException {
-        return Minecraft.getMinecraft()
-            .getResourceManager()
-            .getResource(path)
+    private void paceBackgroundWork(long started) {
+        long ended = System.nanoTime();
+        long resume = ended + Math.min(MAX_BACKGROUND_PAUSE_NANOS, 2 * (ended - started));
+        long remaining;
+        while (!foreground && (remaining = resume - System.nanoTime()) > 0) {
+            LockSupport.parkNanos(this, remaining);
+        }
+    }
+
+    private InputStream openTexture(ResourceLocation path) throws IOException {
+        return resources.getResource(path)
             .getInputStream();
     }
 
-    private static PixelColor readTexture(ResourceLocation path) {
+    private PixelColor readTexture(ResourceLocation path) {
         try (InputStream stream = openTexture(path)) {
-            return readTexture(stream);
+            BufferedImage image = readImage(stream);
+            return image == null ? null : readTexture(image, path);
         } catch (IOException missingTexture) {
             return null;
         }
     }
 
-    private static PixelColor readTexture(InputStream stream) throws IOException {
-        BufferedImage image = ImageIO.read(stream);
-        if (image == null) {
-            return null;
+    private static BufferedImage readImage(InputStream stream) throws IOException {
+        // Avoid ImageIO temporary files while scanning resource packs.
+        try (MemoryCacheImageInputStream image = new MemoryCacheImageInputStream(stream)) {
+            Iterator<ImageReader> readers = ImageIO.getImageReaders(image);
+            if (!readers.hasNext()) {
+                return null;
+            }
+            ImageReader reader = readers.next();
+            try {
+                reader.setInput(image, true, true);
+                return reader.read(0);
+            } finally {
+                reader.dispose();
+            }
         }
+    }
+
+    private static PixelColor readTexture(BufferedImage image, ResourceLocation path) {
         long alpha = 0, red = 0, green = 0, blue = 0;
         boolean opaque = true;
         int width = image.getWidth();
@@ -144,26 +213,25 @@ final class TextureColors {
             return null;
         }
         int rgb = ColorMath.rgb((int) (red / alpha), (int) (green / alpha), (int) (blue / alpha));
-        return new PixelColor(rgb, opaque, isLowContrast(image, rgb, alpha), TexturePattern.classify(image));
+        return new PixelColor(
+            path,
+            rgb,
+            opaque,
+            isLowContrast(image, rgb, alpha),
+            TexturePattern.classify(image),
+            TextureSignature.from(image));
     }
 
     static final class FaceTextures {
 
-        private final String[] names;
         private final List<CompletableFuture<PixelColor>> pixels;
 
-        FaceTextures(String[] names, List<CompletableFuture<PixelColor>> pixels) {
-            this.names = names;
+        FaceTextures(List<CompletableFuture<PixelColor>> pixels) {
             this.pixels = pixels;
         }
 
-        boolean isReady() {
-            for (CompletableFuture<PixelColor> pixel : pixels) {
-                if (!pixel.isDone()) {
-                    return false;
-                }
-            }
-            return true;
+        CompletableFuture<Void> whenReady() {
+            return CompletableFuture.allOf(pixels.toArray(new CompletableFuture<?>[pixels.size()]));
         }
 
         Faces colors(int tint) {
@@ -171,8 +239,9 @@ final class TextureColors {
             boolean opaque = true, uniform = true, lowContrast = true;
             boolean patterned = false;
             int outlinedSides = 0;
-            String first = null;
-            for (int side = 0; side < names.length; side++) {
+            ResourceLocation first = null;
+            TextureSignature[] signatures = new TextureSignature[pixels.size()];
+            for (int side = 0; side < pixels.size(); side++) {
                 PixelColor pixel = pixels.get(side)
                     .join();
                 if (pixel == null) {
@@ -180,13 +249,14 @@ final class TextureColors {
                     uniform = false;
                     continue;
                 }
-                String name = names[side];
+                ResourceLocation path = pixel.path;
                 if (first == null) {
-                    first = name;
+                    first = path;
                 }
-                uniform &= first.equals(name);
+                uniform &= first.equals(path);
                 opaque &= pixel.opaque;
                 lowContrast &= pixel.lowContrast;
+                signatures[side] = pixel.signature;
                 patterned |= pixel.pattern != TexturePattern.SMOOTH;
                 if (side >= FIRST_HORIZONTAL_SIDE && pixel.pattern == TexturePattern.OUTLINED) {
                     outlinedSides++;
@@ -205,7 +275,8 @@ final class TextureColors {
                     opaque,
                     uniform,
                     lowContrast,
-                    pattern);
+                    pattern,
+                    signatures);
         }
     }
 
@@ -235,28 +306,36 @@ final class TextureColors {
         final boolean uniform;
         final boolean lowContrast;
         final TexturePattern pattern;
+        final TextureSignature[] signatures;
 
-        Faces(int rgb, boolean opaque, boolean uniform, boolean lowContrast, TexturePattern pattern) {
+        Faces(int rgb, boolean opaque, boolean uniform, boolean lowContrast, TexturePattern pattern,
+            TextureSignature[] signatures) {
             this.rgb = rgb;
             this.opaque = opaque;
             this.uniform = uniform;
             this.lowContrast = lowContrast;
             this.pattern = pattern;
+            this.signatures = signatures;
         }
     }
 
     private static final class PixelColor {
 
+        final ResourceLocation path;
         final int rgb;
         final boolean opaque;
         final boolean lowContrast;
         final TexturePattern pattern;
+        final TextureSignature signature;
 
-        PixelColor(int rgb, boolean opaque, boolean lowContrast, TexturePattern pattern) {
+        PixelColor(ResourceLocation path, int rgb, boolean opaque, boolean lowContrast, TexturePattern pattern,
+            TextureSignature signature) {
+            this.path = path;
             this.rgb = rgb;
             this.opaque = opaque;
             this.lowContrast = lowContrast;
             this.pattern = pattern;
+            this.signature = signature;
         }
 
         int tint(int tint) {

@@ -11,7 +11,10 @@ import net.minecraft.client.gui.GuiScreen;
 import net.minecraft.client.multiplayer.WorldClient;
 import net.minecraft.client.resources.IReloadableResourceManager;
 import net.minecraft.client.settings.KeyBinding;
+import net.minecraft.util.MathHelper;
 import net.minecraft.util.MovingObjectPosition;
+import net.minecraftforge.common.MinecraftForge;
+import net.minecraftforge.event.world.WorldEvent;
 
 import org.apache.logging.log4j.LogManager;
 import org.lwjgl.input.Keyboard;
@@ -54,7 +57,10 @@ public final class ColorPickerMod {
     @SideOnly(Side.CLIENT)
     public static final class Client {
 
-        private static final long WORLD_INDEX_BUDGET_NANOS = 1_000_000;
+        private static final long INDEX_BUDGET_NANOS = 3_000_000;
+        private static final long BACKGROUND_BUDGET_NANOS = 750_000;
+        private static final long BACKGROUND_INTERVAL_NANOS = 40_000_000;
+        private static final long WORLD_SETTLE_NANOS = 2_000_000_000L;
 
         private final Minecraft minecraft = Minecraft.getMinecraft();
         private final KeyBinding open = new KeyBinding(
@@ -66,6 +72,8 @@ public final class ColorPickerMod {
         private final PickerColor pickerColor = new PickerColor();
         private final Gradient gradient = new Gradient();
         private WorldClient indexWorld;
+        private boolean indexingOpen;
+        private long nextWarmup;
 
         void register() {
             if (Loader.isModLoaded("NotEnoughItems")) {
@@ -76,7 +84,12 @@ public final class ColorPickerMod {
             FMLCommonHandler.instance()
                 .bus()
                 .register(this);
-            ((IReloadableResourceManager) minecraft.getResourceManager()).registerReloadListener(colors);
+            MinecraftForge.EVENT_BUS.register(this);
+            ((IReloadableResourceManager) minecraft.getResourceManager()).registerReloadListener(manager -> {
+                colors.onResourceManagerReload(manager);
+                pickerColor.clearSample();
+                nextWarmup = 0;
+            });
         }
 
         private void loadLegacyKeyBinding() {
@@ -112,24 +125,71 @@ public final class ColorPickerMod {
         }
 
         @SubscribeEvent
-        public void indexBlocks(TickEvent.RenderTickEvent event) {
+        public void unloadWorld(WorldEvent.Unload event) {
+            if (event.world.isRemote && event.world == indexWorld) {
+                resetWorldIndex();
+                indexWorld = null;
+            }
+        }
+
+        private void resetWorldIndex() {
+            colors.resetWorldIndex();
+            pickerColor.clearSample();
+            nextWarmup = 0;
+            indexingOpen = false;
+        }
+
+        @SubscribeEvent
+        public void indexBlocks(TickEvent.ClientTickEvent event) {
             if (event.phase != TickEvent.Phase.END) {
                 return;
             }
             WorldClient world = minecraft.theWorld;
             if (world != indexWorld) {
                 if (indexWorld != null) {
-                    colors.resetWorldIndex();
+                    resetWorldIndex();
                 }
                 indexWorld = world;
             }
             GuiScreen screen = minecraft.currentScreen;
-            if (world != null && minecraft.thePlayer != null
-                && !(screen instanceof GuiDownloadTerrain)
-                && (settings.indexOnWorldJoin() || screen instanceof PickerScreen
-                    || screen instanceof GradientScreen)) {
-                colors.advanceIndex(WORLD_INDEX_BUDGET_NANOS);
+            boolean toolOpen = world != null && minecraft.thePlayer != null
+                && (screen instanceof PickerScreen || screen instanceof GradientScreen);
+            if (toolOpen) {
+                colors.advanceIndex(
+                    INDEX_BUDGET_NANOS,
+                    screen instanceof PickerScreen ? ((PickerScreen) screen).patternReference() : null);
+            } else {
+                if (indexingOpen) {
+                    colors.paceIndex();
+                }
+                if (!(screen instanceof GuiDownloadTerrain) && settings.indexOnWorldJoin()
+                    && !colors.isIndexed()
+                    && world != null
+                    && minecraft.thePlayer != null) {
+                    warmIndex(world);
+                }
             }
+            indexingOpen = toolOpen;
+        }
+
+        private void warmIndex(WorldClient world) {
+            long now = System.nanoTime();
+            if (nextWarmup != 0 && now - nextWarmup < 0) {
+                return;
+            }
+            int chunkX = MathHelper.floor_double(minecraft.thePlayer.posX) >> 4;
+            int chunkZ = MathHelper.floor_double(minecraft.thePlayer.posZ) >> 4;
+            if (world.getChunkFromChunkCoords(chunkX, chunkZ)
+                .isEmpty()) {
+                nextWarmup = 0;
+                return;
+            }
+            if (nextWarmup == 0) {
+                nextWarmup = now + WORLD_SETTLE_NANOS;
+                return;
+            }
+            colors.warmIndex(BACKGROUND_BUDGET_NANOS);
+            nextWarmup = System.nanoTime() + BACKGROUND_INTERVAL_NANOS;
         }
 
         private void show(GuiScreen parent, MovingObjectPosition target, boolean showGradient) {

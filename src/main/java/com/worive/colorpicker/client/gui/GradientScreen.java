@@ -82,7 +82,7 @@ public final class GradientScreen extends ToolScreen {
         } else if (!hasOutput) {
             fontRendererObj.drawString("Drag blocks here", 52, INPUT_Y - 12, MUTED);
         }
-        fontRendererObj.drawString(colors.isIndexed() ? "Outputs" : "Indexing blocks...", ROW_X, OUTPUT_Y - 12, LABEL);
+        fontRendererObj.drawString(colors.isIndexed() ? "Outputs" : "Outputs (searching)", ROW_X, OUTPUT_Y - 12, LABEL);
         drawRect(ROW_X, HOTBAR_Y - 17, TRASH_X + SLOT, HOTBAR_Y - 16, BORDER);
         fontRendererObj.drawString("Hotbar", ROW_X, HOTBAR_Y - 12, LABEL);
 
@@ -164,7 +164,7 @@ public final class GradientScreen extends ToolScreen {
         } else if (inside(x, y, APPLY_X, HOTBAR_Y, APPLY_W, SLOT)) {
             if (!creative()) {
                 lines = Arrays.asList("Available in Creative or Creative+");
-            } else if (colors.isIndexed()) {
+            } else {
                 lines = Arrays.asList(hasOutput() ? "Clears hotbar slots with no output" : "Add an input block first");
             }
         } else if (inside(x, y, TRASH_X, HOTBAR_Y, SLOT, SLOT)) {
@@ -401,9 +401,6 @@ public final class GradientScreen extends ToolScreen {
     }
 
     private boolean hasOutput() {
-        if (!colors.isIndexed()) {
-            return false;
-        }
         for (int i = 0; i < Gradient.SLOTS; i++) {
             if (gradient.output(i) != null) {
                 return true;
