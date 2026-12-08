@@ -12,7 +12,6 @@ import net.minecraft.item.ItemStack;
 import net.minecraft.util.ChatAllowedCharacters;
 import net.minecraft.util.EnumChatFormatting;
 import net.minecraft.util.MovingObjectPosition;
-import net.minecraft.util.ResourceLocation;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -23,86 +22,88 @@ import org.lwjgl.opengl.GL11;
 import com.worive.colorpicker.client.color.BlockColors;
 import com.worive.colorpicker.client.color.BlockColors.Sample;
 import com.worive.colorpicker.client.color.ColorMath;
-import com.worive.colorpicker.client.color.TexturePattern;
+import com.worive.colorpicker.client.gui.PickerSettings.ColorTolerance;
 import com.worive.colorpicker.client.gui.PickerSettings.PatternTolerance;
-import com.worive.colorpicker.client.gui.PickerSettings.Tolerance;
 
 public final class PickerScreen extends ToolScreen {
 
     private static final Logger LOG = LogManager.getLogger("ColorPicker");
 
-    private static final int WIDTH = 282, HEIGHT = 300;
-    private static final int COLUMNS = 12, ROWS = 2, CELL = 20, MATCH_LIMIT = 100;
-    private static final int MATCH_X = 10, MATCH_Y = 226, MATCH_LABEL_Y = MATCH_Y - 14, GRID_HEIGHT = ROWS * CELL;
-    private static final int SCROLL_W = 14, SCROLL_X = WIDTH - 10 - SCROLL_W, THUMB_H = 15;
-    private static final ResourceLocation CREATIVE_TABS = new ResourceLocation(
-        "textures/gui/container/creative_inventory/tabs.png");
-    private static final int SV_X = 10, SV_Y = 33, SV_W = 100, SV_H = 56, HUE_X = 115, HUE_W = 16;
-    private static final int SWATCH_Y = 93, SWATCH_W = 20, EYE_X = 113;
-    private static final int HEX_X = 34, HEX_W = 74, HEX_FIELD = 6;
-    private static final int MODE_Y = 116, MODE_W = 35, MODE_H = 14, RGB_X = 59, HSB_X = 96;
+    private static final int COLUMNS = 9, ROWS = 2, MATCH_LIMIT = 100;
+    private static final int SCROLL_W = 14, SCROLL_GAP = 8, THUMB_H = 15;
+    private static final int MATCH_COLUMN_STEP = (INNER_WIDTH - SCROLL_W - SCROLL_GAP - SLOT) / (COLUMNS - 1);
+    private static final int MATCH_ROW_STEP = SLOT + 3;
+    private static final int GRID_WIDTH = (COLUMNS - 1) * MATCH_COLUMN_STEP + SLOT;
+    private static final int GRID_HEIGHT = (ROWS - 1) * MATCH_ROW_STEP + SLOT;
+    private static final int SV_X = INNER_X, SV_Y = FIRST_SECTION_TOP + SECTION_PADDING, SV_H = 68;
+    private static final int CONTROL_COLUMN_W = 88, COLOR_COLUMN_GAP = 5, HUE_W = 11;
+    private static final int SWATCH_X = WIDTH - INNER_X - CONTROL_COLUMN_W, SWATCH_Y = SV_Y;
+    private static final int HUE_X = SWATCH_X - COLOR_COLUMN_GAP - HUE_W;
+    private static final int SV_W = HUE_X - COLOR_COLUMN_GAP - SV_X;
+    private static final int CONTROL_GAP = 4;
+    private static final int HEX_X = SWATCH_X + SLOT + CONTROL_GAP, HEX_W = WIDTH - INNER_X - HEX_X;
+    private static final int HEX_INSET = 3, HEX_FIELD = 6;
+    private static final int MODE_Y = SWATCH_Y + SLOT + 2, MODE_W = (CONTROL_COLUMN_W - CONTROL_GAP) / 2, MODE_H = 13;
+    private static final int RGB_X = SWATCH_X, HSB_X = RGB_X + MODE_W + CONTROL_GAP;
     private static final int MODE_FOCUS = 7, CHANNELS_PER_MODE = 3;
     private static final int COLOR_TOLERANCE_CONTROL = 9, PATTERN_TOLERANCE_CONTROL = 10, TEXTURE_TYPE_CONTROL = 11;
-    private static final int SLIDER_X = 36, SLIDER_Y = 135, SLIDER_W = 54, CHANNEL_H = 11, SLIDER_INSET = 4;
+    private static final int SLIDER_X = SWATCH_X + 22, SLIDER_Y = MODE_Y + MODE_H + 2;
+    private static final int SLIDER_W = 30, CHANNEL_H = 10, SLIDER_INSET = 4;
     private static final int SLIDER_RANGE = SLIDER_W - 2 * SLIDER_INSET - 1;
-    private static final int FIELD_X = 94, FIELD_W = 37;
-    private static final int SETTINGS_WIDTH = 132, FILTER_X = WIDTH - PANEL_INSET - SETTINGS_WIDTH, FILTER_Y = SV_Y;
-    private static final int COLOR_TOLERANCE_Y = FILTER_Y + FILTERS_HEIGHT + 13;
-    private static final int PATTERN_TOLERANCE_Y = COLOR_TOLERANCE_Y + 24, TEXTURE_TYPE_Y = PATTERN_TOLERANCE_Y + 24;
+    private static final int FIELD_X = SLIDER_X + SLIDER_W + CONTROL_GAP, FIELD_W = WIDTH - INNER_X - FIELD_X;
+    private static final int COLOR_TOLERANCE_Y = SV_Y + SV_H + SECTION_GAP + SteppedSlider.LABEL_OFFSET;
+    private static final int SAMPLE_TOP = COLOR_TOLERANCE_Y + SteppedSlider.HEIGHT + SECTION_PADDING + SECTION_GAP;
+    private static final int EYE_X = INNER_X, EYE_Y = SAMPLE_TOP + SECTION_PADDING;
+    private static final int PATTERN_TOLERANCE_Y = EYE_Y + SLOT + SECTION_GAP + SteppedSlider.LABEL_OFFSET;
+    private static final int TEXTURE_TYPE_Y = PATTERN_TOLERANCE_Y + SteppedSlider.HEIGHT + SECTION_GAP + 14;
+    private static final int FILTER_TOP = TEXTURE_TYPE_Y + TEXTURE_BUTTON_H + SECTION_PADDING + SECTION_GAP;
+    private static final int MATCH_X = INNER_X;
+    private static final int SCROLL_X = MATCH_X + GRID_WIDTH + SCROLL_GAP;
     private static final SteppedSlider COLOR_TOLERANCE_SLIDER = new SteppedSlider(
-        FILTER_X,
+        INNER_X,
         COLOR_TOLERANCE_Y,
-        SETTINGS_WIDTH,
-        PickerSettings.TOLERANCE_STEP_COUNT);
+        INNER_WIDTH,
+        PickerSettings.COLOR_TOLERANCE_STEP_COUNT);
     private static final SteppedSlider PATTERN_TOLERANCE_SLIDER = new SteppedSlider(
-        FILTER_X,
+        INNER_X,
         PATTERN_TOLERANCE_Y,
-        SETTINGS_WIDTH,
+        INNER_WIDTH,
         PickerSettings.PATTERN_TOLERANCE_STEP_COUNT);
-    private static final SteppedSlider TEXTURE_TYPE_SLIDER = new SteppedSlider(
-        FILTER_X,
-        TEXTURE_TYPE_Y,
-        SETTINGS_WIDTH,
-        PickerSettings.PATTERN_STEP_COUNT);
-    private static final SteppedSlider[] SEARCH_SLIDERS = { COLOR_TOLERANCE_SLIDER, PATTERN_TOLERANCE_SLIDER,
-        TEXTURE_TYPE_SLIDER };
-    private static final int HOTBAR_X = 10, HOTBAR_Y = MATCH_Y + GRID_HEIGHT + 9, TRASH_X = 178;
+    private static final int TOLERANCE_FILL = 0xff356327;
+    private static final SteppedSlider[] SEARCH_SLIDERS = { COLOR_TOLERANCE_SLIDER, PATTERN_TOLERANCE_SLIDER };
     private static final String[] CHANNEL_NAMES = { "R", "G", "B", "Hue", "Sat", "Bri" };
     private static final int DRAG_SV = 6, DRAG_HUE = 7, DRAG_SCROLL = 8;
     private static final List<String> PATTERN_TOLERANCE_TOOLTIP = Arrays.asList(
-        "Compares patterns with the block sampled by the eyedropper",
-        "Any shows all layouts",
-        "Rough matches similar seams, stripes, or borders",
-        "Close allows small differences in layout",
-        "Exact requires the same detected layout on each face");
+        EnumChatFormatting.BOLD + "Match a sampled pattern",
+        "Sample with the eyedropper.",
+        EnumChatFormatting.BOLD + "Any" + EnumChatFormatting.RESET + "  All patterns",
+        EnumChatFormatting.BOLD + "Rough" + EnumChatFormatting.RESET + "  Similar overall layout",
+        EnumChatFormatting.BOLD + "Close" + EnumChatFormatting.RESET + "  Small layout differences",
+        EnumChatFormatting.BOLD + "Exact" + EnumChatFormatting.RESET + "  Same layout on all faces");
 
     private final BlockColors colors;
-    private final PickerSettings settings;
     private final PickerColor color;
     private final MovingObjectPosition worldTarget;
     private final GuiTextField[] fields = new GuiTextField[7];
     private List<BlockColors.Entry> matches = Collections.emptyList();
     private int rankedRgb = -1, rankedFilters = -1;
+    private ColorTolerance rankedColorTolerance;
     private long rankedRevision = -1;
-    private Tolerance rankedTolerance;
     private PatternTolerance rankedPatternTolerance;
     private Sample rankedSample;
     private int buttonFocus = -1;
-    private boolean sliderFocusVisible;
+    private boolean searchFocusVisible;
+    private int matchLabelY, matchY;
     private int firstRow;
     private int dragControl = -1;
-    private ItemStack held;
-    private int heldFrom = -1;
     private int sourceX, sourceY;
-    private boolean pickedUpThisClick;
     private String notice = "";
     private int noticeTicks;
 
     public PickerScreen(GuiScreen parent, BlockColors colors, PickerSettings settings, PickerColor color,
         MovingObjectPosition worldTarget, int openKey, Consumer<Boolean> openTool) {
-        super(parent, openKey, openTool, false, WIDTH, HEIGHT);
+        super(parent, openKey, openTool, false, settings);
         this.colors = colors;
-        this.settings = settings;
         this.color = color;
         this.worldTarget = worldTarget;
     }
@@ -113,9 +114,16 @@ public final class PickerScreen extends ToolScreen {
         for (int i = 0; i < CHANNEL_NAMES.length; i++) {
             fields[i] = textField(FIELD_X + 3, channelY(i) + 2, FIELD_W - 6, 6);
         }
-        fields[HEX_FIELD] = textField(HEX_X + 5, SWATCH_Y + 5, HEX_W - 10, 7);
+        fields[HEX_FIELD] = textField(HEX_X + HEX_INSET, SWATCH_Y + 5, HEX_W - 2 * HEX_INSET, 7);
         syncFields();
         Keyboard.enableRepeatEvents(true);
+    }
+
+    @Override
+    void layoutBelowFilters(int filterHeight) {
+        matchLabelY = FILTER_TOP + filterHeight + SECTION_GAP;
+        matchY = matchLabelY + 11;
+        hotbarY = matchY + GRID_HEIGHT + 10 + SECTION_GAP;
     }
 
     private GuiTextField textField(int x, int y, int w, int maxChars) {
@@ -145,7 +153,7 @@ public final class PickerScreen extends ToolScreen {
     @Override
     public void drawScreen(int mouseX, int mouseY, float partialTicks) {
         super.drawScreen(mouseX, mouseY, partialTicks);
-        if (held == null) {
+        if (!filtersOpen() && held == null) {
             drawTooltip(mouseX, mouseY, localX(mouseX), localY(mouseY));
         }
         GL11.glEnable(GL11.GL_DEPTH_TEST);
@@ -155,52 +163,53 @@ public final class PickerScreen extends ToolScreen {
     protected void drawGuiContainerBackgroundLayer(float partialTicks, int mouseX, int mouseY) {
         updateResults();
         int x = localX(mouseX), y = localY(mouseY);
-        beginPanel("ColorPicker", x, y);
+        beginPanel();
+        drawSection(FIRST_SECTION_TOP, SAMPLE_TOP - FIRST_SECTION_TOP - SECTION_GAP);
+        drawSection(SAMPLE_TOP, FILTER_TOP - SAMPLE_TOP - SECTION_GAP);
         drawColorControls(x, y);
-        drawFilters(FILTER_X, FILTER_Y, settings.filters(), x, y);
-        Tolerance tolerance = settings.tolerance();
-        drawSteppedSlider(
+        drawSample(x, y);
+        drawBlockFilters(FILTER_TOP, x, y);
+        ColorTolerance tolerance = settings.colorTolerance();
+        drawSlider(
             COLOR_TOLERANCE_SLIDER,
             "Color tolerance",
             tolerance.label,
             tolerance.ordinal(),
-            buttonFocus == COLOR_TOLERANCE_CONTROL && sliderFocusVisible,
-            dragControl == COLOR_TOLERANCE_CONTROL || COLOR_TOLERANCE_SLIDER.contains(x, y));
+            buttonFocus == COLOR_TOLERANCE_CONTROL && searchFocusVisible,
+            dragControl == COLOR_TOLERANCE_CONTROL || COLOR_TOLERANCE_SLIDER.contains(x, y),
+            TOLERANCE_FILL,
+            true);
         PatternTolerance patternTolerance = settings.patternTolerance();
-        drawSteppedSlider(
+        drawSlider(
             PATTERN_TOLERANCE_SLIDER,
             "Pattern tolerance",
-            patternTolerance.label,
+            needsPatternSample() ? "Needs sample" : patternTolerance.label,
             patternTolerance.ordinal(),
-            buttonFocus == PATTERN_TOLERANCE_CONTROL && sliderFocusVisible,
-            dragControl == PATTERN_TOLERANCE_CONTROL || PATTERN_TOLERANCE_SLIDER.contains(x, y));
-        TexturePattern pattern = settings.pickerTextureType();
-        drawSteppedSlider(
-            TEXTURE_TYPE_SLIDER,
-            "Texture type",
-            pattern.label,
-            pattern.ordinal(),
-            buttonFocus == TEXTURE_TYPE_CONTROL && sliderFocusVisible,
-            dragControl == TEXTURE_TYPE_CONTROL || TEXTURE_TYPE_SLIDER.contains(x, y));
-        drawRect(MATCH_X, MATCH_Y - 22, WIDTH - 10, MATCH_Y - 21, BORDER);
+            buttonFocus == PATTERN_TOLERANCE_CONTROL && searchFocusVisible,
+            dragControl == PATTERN_TOLERANCE_CONTROL || PATTERN_TOLERANCE_SLIDER.contains(x, y),
+            TOLERANCE_FILL,
+            true);
+        drawTextureTypeButtons(
+            TEXTURE_TYPE_Y,
+            settings.pickerTextureType(),
+            x,
+            y,
+            buttonFocus == TEXTURE_TYPE_CONTROL && searchFocusVisible);
         drawResults(x, y);
-        if (noticeTicks > 0) {
-            fontRendererObj
-                .drawString(notice, WIDTH - 10 - fontRendererObj.getStringWidth(notice), MATCH_LABEL_Y, LABEL);
-        }
         drawHotbar(x, y);
         drawCursor(held, x, y);
+        drawFilterPopup(x, y);
         endPanel();
     }
 
     private void updateResults() {
         int rgb = color.rgb();
         int filters = settings.pickerFilters();
-        Tolerance tolerance = settings.tolerance();
+        ColorTolerance tolerance = settings.colorTolerance();
         PatternTolerance patternTolerance = settings.patternTolerance();
         Sample reference = patternReference();
         boolean queryChanged = rankedRgb != rgb || rankedFilters != filters
-            || rankedTolerance != tolerance
+            || rankedColorTolerance != tolerance
             || rankedPatternTolerance != patternTolerance
             || rankedSample != reference;
         if (queryChanged || rankedRevision != colors.revision()) {
@@ -215,7 +224,7 @@ public final class PickerScreen extends ToolScreen {
             firstRow = queryChanged ? 0 : Math.min(firstRow, lastRow());
             rankedRgb = rgb;
             rankedFilters = filters;
-            rankedTolerance = tolerance;
+            rankedColorTolerance = tolerance;
             rankedPatternTolerance = patternTolerance;
             rankedSample = reference;
             rankedRevision = colors.revision();
@@ -248,45 +257,45 @@ public final class PickerScreen extends ToolScreen {
         outline(HUE_X - 1, hueMarker - 1, HUE_W + 2, 3, 0xffffffff, 0xff181818);
 
         outline(
-            SV_X,
+            SWATCH_X,
             SWATCH_Y,
-            SWATCH_W,
+            SLOT,
             SLOT,
             solid(color.rgb()),
-            inside(x, y, SV_X, SWATCH_Y, SWATCH_W, SLOT) ? LABEL : MUTED);
-        drawInventorySlot(EYE_X, SWATCH_Y);
-        if (color.sampledStack == null) {
-            drawDropper(EYE_X + 5, SWATCH_Y + 4, LABEL);
-        } else {
-            drawStack(color.sampledStack, EYE_X + 1, SWATCH_Y + 1, false);
-        }
-        highlight(EYE_X, SWATCH_Y, x, y);
+            inside(x, y, SWATCH_X, SWATCH_Y, SLOT, SLOT) ? LABEL : MUTED);
         drawField(HEX_FIELD, HEX_X, SWATCH_Y, HEX_W, SLOT);
-
-        fontRendererObj.drawString("Channels", SV_X, MODE_Y + 3, LABEL);
         drawChannelMode("RGB", RGB_X, !color.hsbChannels, x, y);
         drawChannelMode("HSB", HSB_X, color.hsbChannels, x, y);
 
         int first = firstChannel();
         for (int i = first; i < first + CHANNELS_PER_MODE; i++) {
             int row = channelY(i);
-            fontRendererObj.drawString(CHANNEL_NAMES[i], SV_X, row + 2, LABEL);
+            fontRendererObj.drawString(CHANNEL_NAMES[i], SWATCH_X, row + 1, LABEL);
             drawChannel(i, row, x, y);
             drawField(i, FIELD_X, row, FIELD_W, CHANNEL_H);
         }
     }
 
-    private void drawChannelMode(String label, int left, boolean selected, int x, int y) {
-        if (selected) {
-            if (buttonFocus == MODE_FOCUS) {
-                drawButtonFocus(left, MODE_Y, MODE_W, MODE_H);
-            }
-            frame(left, MODE_Y, MODE_W, MODE_H, 0xffd8d8d8, true);
-            int textX = left + (MODE_W - fontRendererObj.getStringWidth(label)) / 2;
-            fontRendererObj.drawString(label, textX, MODE_Y + 3, LABEL);
+    private void drawSample(int x, int y) {
+        drawInventorySlot(EYE_X, EYE_Y);
+        if (color.sampledStack == null) {
+            drawDropper(EYE_X + 5, EYE_Y + 4, LABEL);
         } else {
-            drawAction(label, left, MODE_Y, MODE_W, MODE_H, x, y, true);
+            drawStack(color.sampledStack, EYE_X + 1, EYE_Y + 1, false);
         }
+        highlight(EYE_X, EYE_Y, x, y);
+        String label = color.sampledStack == null && color.sample != null ? "World sample" : "Eyedropper";
+        fontRendererObj.drawString(label, EYE_X + SLOT + 5, EYE_Y + 5, LABEL);
+    }
+
+    private void drawChannelMode(String label, int left, boolean selected, int x, int y) {
+        if (selected && buttonFocus == MODE_FOCUS) {
+            drawButtonFocus(left, MODE_Y, MODE_W, MODE_H);
+        }
+        boolean hovered = inside(x, y, left, MODE_Y, MODE_W, MODE_H);
+        drawChoiceTexture(left, MODE_Y, MODE_W, MODE_H, false, selected);
+        int textColor = selected ? 0xffffff : (hovered ? 0xffffa0 : 0xe0e0e0);
+        drawControlLabel(label, left, MODE_Y, MODE_W, MODE_H, textColor, true, 0);
     }
 
     private int firstChannel() {
@@ -294,7 +303,7 @@ public final class PickerScreen extends ToolScreen {
     }
 
     private static int channelY(int channel) {
-        return SLIDER_Y + channel % CHANNELS_PER_MODE * 14;
+        return SLIDER_Y + channel % CHANNELS_PER_MODE * 11;
     }
 
     private void drawChannel(int channel, int y, int mouseX, int mouseY) {
@@ -313,7 +322,7 @@ public final class PickerScreen extends ToolScreen {
         }
         int thumbX = SLIDER_X + SLIDER_INSET + Math.round(color.value(channel) * SLIDER_RANGE) - 3;
         boolean hovered = dragControl == channel || inside(mouseX, mouseY, SLIDER_X, y, SLIDER_W, CHANNEL_H);
-        drawButtonSkin(thumbX, y, 7, CHANNEL_H, hovered ? 2 : 1);
+        drawSliderThumb(thumbX, y, CHANNEL_H, hovered);
     }
 
     private void drawField(int i, int x, int y, int w, int h) {
@@ -327,13 +336,14 @@ public final class PickerScreen extends ToolScreen {
 
     private void drawResults(int mouseX, int mouseY) {
         boolean complete = colors.isSearchComplete(patternReference());
-        String label = matches.isEmpty() ? "Matches"
-            : (matches.size() == MATCH_LIMIT ? "Top " : "") + matches.size()
-                + (complete ? " matches" : " matches so far");
-        fontRendererObj.drawString(label, MATCH_X, MATCH_LABEL_Y, LABEL);
+        String label = noticeTicks > 0 ? notice
+            : "Matches (" + (matches.size() == MATCH_LIMIT ? "top " : "")
+                + matches.size()
+                + (complete ? ")" : " so far)");
+        fontRendererObj.drawString(label, MATCH_X, matchLabelY, LABEL);
         for (int slot = 0; slot < COLUMNS * ROWS; slot++) {
-            int x = MATCH_X + slot % COLUMNS * CELL + 1;
-            int y = MATCH_Y + slot / COLUMNS * CELL + 1;
+            int x = MATCH_X + slot % COLUMNS * MATCH_COLUMN_STEP;
+            int y = matchY + slot / COLUMNS * MATCH_ROW_STEP;
             drawInventorySlot(x, y);
             int index = firstRow * COLUMNS + slot;
             if (index < matches.size()) {
@@ -341,9 +351,9 @@ public final class PickerScreen extends ToolScreen {
                 highlight(x, y, mouseX, mouseY);
             }
         }
-        frame(SCROLL_X, MATCH_Y, SCROLL_W, GRID_HEIGHT, SLOT_GREY, true);
+        frame(SCROLL_X, matchY, SCROLL_W, GRID_HEIGHT, SLOT_GREY, true);
         int last = lastRow();
-        int thumbY = MATCH_Y + 1;
+        int thumbY = matchY + 1;
         if (last > 0) {
             thumbY += Math.round((GRID_HEIGHT - THUMB_H - 2) * firstRow / (float) last);
         }
@@ -353,39 +363,34 @@ public final class PickerScreen extends ToolScreen {
         drawTexturedModalRect(SCROLL_X + 1, thumbY, last > 0 ? 232 : 244, 0, 12, THUMB_H);
         if (matches.isEmpty()) {
             boolean needsSample = needsPatternSample();
-            String empty = needsSample ? "Sample a block with the eyedropper"
-                : complete ? "No matches" : "Looking for matches...";
-            int center = MATCH_X + COLUMNS * CELL / 2;
-            int textWidth = fontRendererObj.getStringWidth(empty);
-            int emptyHeight = needsSample ? 26 : 16;
-            int emptyTop = MATCH_Y + (GRID_HEIGHT - emptyHeight) / 2;
-            frame(center - textWidth / 2 - 4, emptyTop, textWidth + 8, emptyHeight, 0xffc6c6c6, false);
-            fontRendererObj.drawString(empty, center - textWidth / 2, emptyTop + 4, LABEL);
-            if (needsSample) {
-                String detail = "to compare patterns";
-                fontRendererObj
-                    .drawString(detail, center - fontRendererObj.getStringWidth(detail) / 2, emptyTop + 14, LABEL);
+            String empty = needsSample ? "Sample a block" : complete ? "No matching blocks" : "Looking for matches...";
+            String detail = needsSample ? "Use the sample slot above" : complete ? "Try looser search filters" : "";
+            frame(MATCH_X, matchY, GRID_WIDTH, GRID_HEIGHT, 0xff535353, true);
+            int center = MATCH_X + GRID_WIDTH / 2;
+            drawCenteredString(fontRendererObj, empty, center, matchY + (detail.isEmpty() ? 14 : 8), 0xffffff);
+            if (!detail.isEmpty()) {
+                drawCenteredString(fontRendererObj, detail, center, matchY + 20, 0xe0e0e0);
             }
         }
     }
 
     private void drawHotbar(int mouseX, int mouseY) {
-        drawRect(HOTBAR_X, HOTBAR_Y - 5, WIDTH - 10, HOTBAR_Y - 4, BORDER);
+        fontRendererObj.drawString("Hotbar", HOTBAR_X, hotbarY - 10, LABEL);
         for (int slot = 0; slot < 9; slot++) {
             int x = HOTBAR_X + slot * SLOT;
-            drawInventorySlot(x, HOTBAR_Y);
+            drawInventorySlot(x, hotbarY);
             if (heldFrom != slot) {
-                drawStack(mc.thePlayer.inventory.getStackInSlot(slot), x + 1, HOTBAR_Y + 1, true);
+                drawStack(mc.thePlayer.inventory.getStackInSlot(slot), x + 1, hotbarY + 1, true);
             }
-            highlight(x, HOTBAR_Y, mouseX, mouseY);
+            highlight(x, hotbarY, mouseX, mouseY);
         }
-        drawTrash(TRASH_X, HOTBAR_Y, creative());
-        highlight(TRASH_X, HOTBAR_Y, mouseX, mouseY);
+        drawTrash(TRASH_X, hotbarY, inventoryCheats());
+        highlight(TRASH_X, hotbarY, mouseX, mouseY);
     }
 
     @Override
     ItemStack hoveredStack(int x, int y) {
-        if (held != null) {
+        if (held != null || filtersOpen()) {
             return null;
         }
         int match = matchAt(x, y);
@@ -403,36 +408,40 @@ public final class PickerScreen extends ToolScreen {
         List<String> text = null;
         int match = matchAt(x, y);
         int hotbar = hotbarAt(x, y);
+        int textureType = textureTypeAt(x, y, TEXTURE_TYPE_Y);
         if (match >= 0 && match < matches.size()) {
             BlockColors.Entry entry = matches.get(match);
             text = Arrays.asList(
                 entry.stack.getDisplayName(),
                 EnumChatFormatting.GRAY + ColorMath.hex(entry.rgb),
-                creative() ? "Middle-click to take one item" : "Click to sample");
+                canPlacePreview(entry.stack) ? "Middle-click to take one item" : "Click to sample");
         } else if (eyedropperAt(x, y)) {
             text = Arrays
                 .asList("Eyedropper", "Drop an item to sample", "Right-click to sample the block you aimed at");
-        } else if (inside(x, y, SV_X, SWATCH_Y, SWATCH_W, SLOT)) {
+        } else if (inside(x, y, SWATCH_X, SWATCH_Y, SLOT, SLOT)) {
             text = Arrays.asList(ColorMath.hex(color.rgb()), "Click to copy hex");
         } else if (dragControl != COLOR_TOLERANCE_CONTROL && COLOR_TOLERANCE_SLIDER.contains(x, y)) {
-            text = Arrays.asList("Maximum color difference", "Any on the left, Strict on the right");
+            text = Arrays.asList(
+                "Move right to require closer colors",
+                "Any allows all colors",
+                "Exact requires the same color");
         } else if (dragControl != PATTERN_TOLERANCE_CONTROL && PATTERN_TOLERANCE_SLIDER.contains(x, y)) {
             text = PATTERN_TOLERANCE_TOOLTIP;
-        } else if (dragControl != TEXTURE_TYPE_CONTROL && TEXTURE_TYPE_SLIDER.contains(x, y)) {
-            text = PATTERN_TOOLTIP;
-        } else if (inside(x, y, TRASH_X, HOTBAR_Y, SLOT, SLOT)) {
+        } else if (textureType >= 0) {
+            text = textureTypeTooltip(textureType);
+        } else if (inside(x, y, TRASH_X, hotbarY, SLOT, SLOT)) {
             text = Arrays.asList(
                 "Destroy Item",
-                creative() ? "Drop a hotbar item here to delete it" : "Available in Creative mode");
+                inventoryCheats() ? "Drop a hotbar item here to delete it" : "Available in Creative or NEI Cheat Mode");
         } else if (hotbar >= 0) {
             ItemStack stack = mc.thePlayer.inventory.getStackInSlot(hotbar);
             if (stack != null) {
                 text = Arrays.asList(stack.getDisplayName(), "Right-click to sample");
             }
         } else {
-            int filter = filterAt(x, y, FILTER_X, FILTER_Y);
-            if (filter != 0) {
-                text = filterTooltip(filter, settings.filters());
+            Filter filter = filterChipAt(x, y, FILTER_TOP);
+            if (filter != null) {
+                text = filterChipTooltip(filter);
             }
         }
         if (text != null) {
@@ -452,8 +461,8 @@ public final class PickerScreen extends ToolScreen {
         syncFields();
         if (field >= 0) {
             if (button == 0) {
-                int left = field == HEX_FIELD ? HEX_X + 5 : FIELD_X + 3;
-                int right = field == HEX_FIELD ? HEX_X + HEX_W - 6 : FIELD_X + FIELD_W - 4;
+                int left = field == HEX_FIELD ? HEX_X + HEX_INSET : FIELD_X + 3;
+                int right = field == HEX_FIELD ? HEX_X + HEX_W - HEX_INSET - 1 : FIELD_X + FIELD_W - 4;
                 int top = field == HEX_FIELD ? SWATCH_Y + 5 : channelY(field) + 2;
                 fields[field].mouseClicked(Math.max(left, Math.min(right, x)), top, button);
             }
@@ -462,7 +471,7 @@ public final class PickerScreen extends ToolScreen {
         if (button > 2) {
             return;
         }
-        if (button == 0 && lastRow() > 0 && inside(x, y, SCROLL_X, MATCH_Y, SCROLL_W, GRID_HEIGHT)) {
+        if (button == 0 && lastRow() > 0 && inside(x, y, SCROLL_X, matchY, SCROLL_W, GRID_HEIGHT)) {
             dragControl = DRAG_SCROLL;
             scrollTo(y);
             return;
@@ -479,7 +488,7 @@ public final class PickerScreen extends ToolScreen {
         int hotbar = hotbarAt(x, y);
         if (match >= 0 && match < matches.size()) {
             BlockColors.Entry entry = matches.get(match);
-            if (button == 1 || !creative()) {
+            if (button == 1 || !canPlacePreview(entry.stack)) {
                 sample(entry.stack);
             } else if (button == 2) {
                 takeItem(entry);
@@ -493,7 +502,7 @@ public final class PickerScreen extends ToolScreen {
         }
         if (hotbar >= 0) {
             ItemStack stack = mc.thePlayer.inventory.getStackInSlot(hotbar);
-            if (button == 1 || !creative()) {
+            if (button == 1 || !inventoryCheats()) {
                 if (stack != null) {
                     sample(stack);
                 }
@@ -508,20 +517,18 @@ public final class PickerScreen extends ToolScreen {
             return;
         }
         if (held != null) {
-            if (inside(x, y, TRASH_X, HOTBAR_Y, SLOT, SLOT)) {
+            if (inside(x, y, TRASH_X, hotbarY, SLOT, SLOT)) {
                 discardHeld();
             } else {
                 clearHeld();
             }
             return;
         }
-        if (inside(x, y, SV_X, SWATCH_Y, SWATCH_W, SLOT)) {
+        if (inside(x, y, SWATCH_X, SWATCH_Y, SLOT, SLOT)) {
             copyHex();
             return;
         }
-        int filter = filterAt(x, y, FILTER_X, FILTER_Y);
-        if (filter != 0) {
-            settings.toggleFilter(filter);
+        if (clickBlockFilters(FILTER_TOP, x, y)) {
             return;
         }
         if (inside(x, y, RGB_X, MODE_Y, MODE_W, MODE_H)) {
@@ -535,11 +542,18 @@ public final class PickerScreen extends ToolScreen {
         for (int i = 0; i < SEARCH_SLIDERS.length; i++) {
             if (SEARCH_SLIDERS[i].contains(x, y)) {
                 buttonFocus = COLOR_TOLERANCE_CONTROL + i;
-                sliderFocusVisible = false;
+                searchFocusVisible = false;
                 dragControl = buttonFocus;
                 adjust(x, y);
                 return;
             }
+        }
+        int textureType = textureTypeAt(x, y, TEXTURE_TYPE_Y);
+        if (textureType >= 0) {
+            buttonFocus = TEXTURE_TYPE_CONTROL;
+            searchFocusVisible = false;
+            settings.setPickerTextureTypeStep(textureType);
+            return;
         }
         int first = firstChannel();
         for (int i = first; i < first + CHANNELS_PER_MODE; i++) {
@@ -575,6 +589,9 @@ public final class PickerScreen extends ToolScreen {
             return;
         }
         pickedUpThisClick = false;
+        if (trashOutside(mouseX, mouseY)) {
+            return;
+        }
         int x = localX(mouseX), y = localY(mouseY);
         if (Math.abs(x - sourceX) < 3 && Math.abs(y - sourceY) < 3) {
             return;
@@ -584,13 +601,16 @@ public final class PickerScreen extends ToolScreen {
             sampleHeld();
         } else if (slot >= 0) {
             placeHeld(slot);
-        } else if (inside(x, y, TRASH_X, HOTBAR_Y, SLOT, SLOT)) {
+        } else if (inside(x, y, TRASH_X, hotbarY, SLOT, SLOT)) {
             discardHeld();
         }
     }
 
     @Override
     protected void keyTyped(char typed, int key) {
+        if (handleFilterPopupKey(key)) {
+            return;
+        }
         int focused = focusedField();
         if (focused < 0 && (key == Keyboard.KEY_PRIOR || key == Keyboard.KEY_NEXT)) {
             int step = key == Keyboard.KEY_PRIOR ? -ROWS : ROWS;
@@ -614,11 +634,18 @@ public final class PickerScreen extends ToolScreen {
             tabColorControls(focused);
             return;
         }
-        if (buttonFocus >= COLOR_TOLERANCE_CONTROL) {
+        if (buttonFocus == TEXTURE_TYPE_CONTROL) {
+            int step = textureTypeKeyStep(settings.pickerTextureType(), key);
+            if (step >= 0) {
+                searchFocusVisible = true;
+                settings.setPickerTextureTypeStep(step);
+                return;
+            }
+        } else if (buttonFocus >= COLOR_TOLERANCE_CONTROL) {
             SteppedSlider slider = SEARCH_SLIDERS[buttonFocus - COLOR_TOLERANCE_CONTROL];
             int step = slider.keyStep(searchSliderStep(buttonFocus), key);
             if (step >= 0) {
-                sliderFocusVisible = true;
+                searchFocusVisible = true;
                 setSearchSliderStep(buttonFocus, step);
                 return;
             }
@@ -663,7 +690,7 @@ public final class PickerScreen extends ToolScreen {
             copyHex();
             return;
         }
-        if (held != null && creative()) {
+        if (held != null && inventoryCheats()) {
             for (int i = 0; i < 9; i++) {
                 if (key == mc.gameSettings.keyBindsHotbar[i].getKeyCode()) {
                     placeHeld(i);
@@ -694,37 +721,24 @@ public final class PickerScreen extends ToolScreen {
         syncFields();
         int control = order.get(next);
         buttonFocus = control >= fields.length ? control : -1;
-        sliderFocusVisible = control >= COLOR_TOLERANCE_CONTROL;
+        searchFocusVisible = control >= COLOR_TOLERANCE_CONTROL;
         if (buttonFocus < 0) {
             fields[control].setFocused(true);
         }
     }
 
     private int searchSliderStep(int control) {
-        switch (control) {
-            case COLOR_TOLERANCE_CONTROL:
-                return settings.tolerance()
-                    .ordinal();
-            case PATTERN_TOLERANCE_CONTROL:
-                return settings.patternTolerance()
-                    .ordinal();
-            default:
-                return settings.pickerTextureType()
-                    .ordinal();
-        }
+        return control == COLOR_TOLERANCE_CONTROL ? settings.colorTolerance()
+            .ordinal()
+            : settings.patternTolerance()
+                .ordinal();
     }
 
     private void setSearchSliderStep(int control, int step) {
-        switch (control) {
-            case COLOR_TOLERANCE_CONTROL:
-                settings.setToleranceStep(step);
-                break;
-            case PATTERN_TOLERANCE_CONTROL:
-                settings.setPatternToleranceStep(step);
-                break;
-            default:
-                settings.setPickerTextureTypeStep(step);
-                break;
+        if (control == COLOR_TOLERANCE_CONTROL) {
+            settings.setColorToleranceStep(step);
+        } else {
+            settings.setPatternToleranceStep(step);
         }
     }
 
@@ -794,7 +808,7 @@ public final class PickerScreen extends ToolScreen {
     }
 
     private boolean eyedropperAt(int x, int y) {
-        return inside(x, y, EYE_X, SWATCH_Y, SLOT, SLOT);
+        return inside(x, y, EYE_X, EYE_Y, SLOT, SLOT);
     }
 
     @Override
@@ -876,32 +890,9 @@ public final class PickerScreen extends ToolScreen {
         pickedUpThisClick = true;
     }
 
-    private void placeHeld(int slot) {
-        if (creative() && slot != heldFrom) {
-            if (heldFrom >= 0) {
-                putInventory(heldFrom, mc.thePlayer.inventory.getStackInSlot(slot));
-            }
-            putInventory(slot, held);
-        }
-        clearHeld();
-    }
-
     private void sampleHeld() {
         sample(held);
         clearHeld();
-    }
-
-    private void discardHeld() {
-        if (creative() && heldFrom >= 0) {
-            putInventory(heldFrom, null);
-        }
-        clearHeld();
-    }
-
-    private void clearHeld() {
-        held = null;
-        heldFrom = -1;
-        pickedUpThisClick = false;
     }
 
     private void copyHex() {
@@ -918,10 +909,10 @@ public final class PickerScreen extends ToolScreen {
     public void handleMouseInput() {
         super.handleMouseInput();
         int wheel = Mouse.getEventDWheel();
-        if (wheel != 0 && mc.currentScreen == this) {
+        if (wheel != 0 && mc.currentScreen == this && !filtersOpen()) {
             int x = localX(Mouse.getEventX() * width / mc.displayWidth);
             int y = localY(height - Mouse.getEventY() * height / mc.displayHeight - 1);
-            if (inside(x, y, MATCH_X, MATCH_Y, SCROLL_X + SCROLL_W - MATCH_X, GRID_HEIGHT)) {
+            if (inside(x, y, MATCH_X, matchY, SCROLL_X + SCROLL_W - MATCH_X, GRID_HEIGHT)) {
                 firstRow = Math.max(0, Math.min(lastRow(), firstRow - Integer.signum(wheel)));
             }
         }
@@ -934,18 +925,16 @@ public final class PickerScreen extends ToolScreen {
     private void scrollTo(int y) {
         int rows = lastRow();
         if (rows > 0) {
-            firstRow = Math.round(rows * fraction(y, MATCH_Y + 1 + THUMB_H / 2, GRID_HEIGHT - THUMB_H - 2));
+            firstRow = Math.round(rows * fraction(y, matchY + 1 + THUMB_H / 2, GRID_HEIGHT - THUMB_H - 2));
         }
     }
 
     private int matchAt(int x, int y) {
-        return inside(x, y, MATCH_X, MATCH_Y, COLUMNS * CELL, GRID_HEIGHT)
-            ? (firstRow + (y - MATCH_Y) / CELL) * COLUMNS + (x - MATCH_X) / CELL
-            : -1;
-    }
-
-    private int hotbarAt(int x, int y) {
-        return inside(x, y, HOTBAR_X, HOTBAR_Y, 9 * SLOT, SLOT) ? (x - HOTBAR_X) / SLOT : -1;
+        int columnOffset = x - MATCH_X, rowOffset = y - matchY;
+        return inside(x, y, MATCH_X, matchY, GRID_WIDTH, GRID_HEIGHT) && columnOffset % MATCH_COLUMN_STEP < SLOT
+            && rowOffset % MATCH_ROW_STEP < SLOT
+                ? (firstRow + rowOffset / MATCH_ROW_STEP) * COLUMNS + columnOffset / MATCH_COLUMN_STEP
+                : -1;
     }
 
     private int fieldAt(int x, int y) {

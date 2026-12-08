@@ -44,16 +44,26 @@ public final class Gradient {
         return selected[i];
     }
 
-    public boolean cycle(int i, int direction) {
-        int current = rank(i);
-        int next = current + direction;
-        if (current < 0 || next < 0
-            || next >= alternatives.get(i)
-                .size()) {
+    public int alternativeCount(int i) {
+        return alternatives.get(i)
+            .size();
+    }
+
+    public ItemStack alternative(int slot, int rank) {
+        return alternatives.get(slot)
+            .get(rank).stack;
+    }
+
+    public boolean cycle(int slot, int direction) {
+        return rank(slot) >= 0 && selectAlternative(slot, rank(slot) + direction);
+    }
+
+    public boolean selectAlternative(int slot, int rank) {
+        if (rank < 0 || rank >= alternativeCount(slot)) {
             return false;
         }
-        selected[i] = next;
-        manualChoices[i] = output(i);
+        selected[slot] = rank;
+        manualChoices[slot] = alternative(slot, rank);
         return true;
     }
 

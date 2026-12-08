@@ -42,13 +42,16 @@ public final class BlockColors implements IResourceManagerReloadListener {
     public static final int NO_TILE_ENTITIES = 16;
     public static final int LOW_CONTRAST = 32;
     public static final int NO_FALLING = 64;
-    public static final int ALL_FILTERS = FULL | SOLID
+    public static final int HAS_RECIPE = 1024;
+    public static final int BLOCK_FILTERS = FULL | SOLID
         | OPAQUE
         | SAME_TEXTURE
         | NO_TILE_ENTITIES
         | LOW_CONTRAST
         | NO_FALLING
-        | TexturePattern.FILTERS;
+        | HAS_RECIPE;
+    public static final int ALL_FILTERS = BLOCK_FILTERS | TexturePattern.FILTERS;
+    private static final int EXCLUSION_SHIFT = 16;
     private static final Logger LOG = LogManager.getLogger("ColorPicker");
     // Forge 1.7.10 sends net.minecraft loggers to latest.log.
     private static final Logger INDEX_LOG = LogManager.getLogger("net.minecraft.ColorPicker");
@@ -84,6 +87,7 @@ public final class BlockColors implements IResourceManagerReloadListener {
     private long nextIndexProgress;
     private long revision;
     private PatternSearch patternSearch;
+    private RecipeOutputs recipeOutputs;
 
     @Override
     public void onResourceManagerReload(IResourceManager manager) {
@@ -94,6 +98,7 @@ public final class BlockColors implements IResourceManagerReloadListener {
     /** Invalidates world-dependent variants and keeps decoded textures from the active resource pack. */
     public void resetWorldIndex() {
         resetEntries();
+        recipeOutputs = null;
         textures.setForeground(false);
         textures.cancelPending();
     }
@@ -185,6 +190,10 @@ public final class BlockColors implements IResourceManagerReloadListener {
         }
     }
 
+    public static int withExclusions(int required, int excluded) {
+        return required | ((excluded & BLOCK_FILTERS) << EXCLUSION_SHIFT);
+    }
+
     List<Entry> closest(double[] lab, int filter, int limit) {
         return closest(lab, filter, limit, Double.POSITIVE_INFINITY, null, Double.POSITIVE_INFINITY);
     }
@@ -193,6 +202,7 @@ public final class BlockColors implements IResourceManagerReloadListener {
      * Returns matches among the variants discovered so far within the squared Oklab tolerance.
      * A block sample filters by mean face pattern distance and ranks by pattern before color.
      * Pattern distance ranges from zero (identical layout) to one. Pass a null sample to rank by color alone.
+     * The recipe filter checks crafting, smelting, and outputs exposed by NEI's recipe catalog.
      */
     public List<Entry> closest(int rgb, int filter, int limit, double maxDistanceSquared, Sample reference,
         double maxPatternDistance) {
@@ -208,10 +218,16 @@ public final class BlockColors implements IResourceManagerReloadListener {
             }
             available = patternSearch.scores.size();
         }
+        int excluded = filter >>> EXCLUSION_SHIFT;
+        int required = filter & ALL_FILTERS;
+        boolean checkRecipe = ((required | excluded) & HAS_RECIPE) != 0;
+        boolean requireRecipe = (required & HAS_RECIPE) != 0;
+        int requiredFlags = required & ~HAS_RECIPE;
+        int excludedFlags = excluded & ~HAS_RECIPE;
         PriorityQueue<Match> nearest = new PriorityQueue<>(limit, MATCH_ORDER.reversed());
         for (int i = 0; i < available; i++) {
             Entry entry = entries.get(i);
-            if ((entry.flags & filter) != filter) {
+            if ((entry.flags & requiredFlags) != requiredFlags || (entry.flags & excludedFlags) != 0) {
                 continue;
             }
             double distance = ColorMath.distance(entry.lab, lab);
@@ -229,6 +245,9 @@ public final class BlockColors implements IResourceManagerReloadListener {
                     continue;
                 }
             }
+            if (checkRecipe && hasRecipe(entry.stack) != requireRecipe) {
+                continue;
+            }
             nearest.add(new Match(entry, distance, patternDistance));
             if (nearest.size() > limit) {
                 nearest.remove();
@@ -240,6 +259,13 @@ public final class BlockColors implements IResourceManagerReloadListener {
         }
         Collections.reverse(result);
         return result;
+    }
+
+    private boolean hasRecipe(ItemStack stack) {
+        if (recipeOutputs == null) {
+            recipeOutputs = new RecipeOutputs();
+        }
+        return recipeOutputs.contains(stack);
     }
 
     /** Samples a block or item texture, returning null when no color can be read. */

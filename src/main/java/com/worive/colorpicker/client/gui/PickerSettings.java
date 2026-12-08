@@ -11,22 +11,21 @@ import com.worive.colorpicker.client.color.TexturePattern;
 public final class PickerSettings {
 
     private static final TexturePattern[] PATTERN_STEPS = TexturePattern.values();
-    private static final Tolerance[] TOLERANCE_STEPS = Tolerance.values();
+    private static final ColorTolerance[] COLOR_TOLERANCE_STEPS = ColorTolerance.values();
     private static final PatternTolerance[] PATTERN_TOLERANCE_STEPS = PatternTolerance.values();
-    static final int PATTERN_STEP_COUNT = PATTERN_STEPS.length;
-    static final int TOLERANCE_STEP_COUNT = TOLERANCE_STEPS.length;
+    static final int COLOR_TOLERANCE_STEP_COUNT = COLOR_TOLERANCE_STEPS.length;
     static final int PATTERN_TOLERANCE_STEP_COUNT = PATTERN_TOLERANCE_STEPS.length;
 
     private final Configuration config;
     private final Property matchTolerance;
     private final Property patternToleranceProperty;
-    private final Property enabledFilters;
+    private final Property enabledFilters, excludedFilters;
     private final Property pickerTextureTypeProperty;
     private final boolean indexOnWorldJoin;
-    private Tolerance tolerance;
+    private ColorTolerance colorTolerance;
     private PatternTolerance patternTolerance;
     private TexturePattern pickerTextureType;
-    private int filters;
+    private int filters, excluded;
 
     /** Loads preferences from the game's config directory, including installs using the original filename. */
     public PickerSettings(File gameDirectory) {
@@ -42,13 +41,19 @@ public final class PickerSettings {
             "enabledFilters",
             0,
             "Enabled filters. Add the values for Full cubes (1), Collidable (2), Opaque (4), One texture (8), "
-                + "No tile entities (16), Low contrast (32), and No falling (64). "
+                + "No tile entities (16), Low contrast (32), No falling (64), and Has recipe (1024). "
                 + "For Texture type, add 128 for Smooth, 256 for Patterned, or 512 for Outlined.");
         filters = enabledFilters.getInt(0) & BlockColors.ALL_FILTERS;
         if (Integer.bitCount(filters & TexturePattern.FILTERS) > 1) {
             filters &= ~TexturePattern.FILTERS;
             enabledFilters.set(filters);
         }
+        excludedFilters = config.get(
+            Configuration.CATEGORY_GENERAL,
+            "excludedFilters",
+            0,
+            "Excluded block properties. Uses the same values as enabledFilters, except for Texture type.");
+        excluded = excludedFilters.getInt(0) & BlockColors.BLOCK_FILTERS & ~filters;
         String category = Configuration.CATEGORY_GENERAL;
         Property legacyMatchSample = config.getCategory(category)
             .get("matchSamplePattern");
@@ -81,13 +86,14 @@ public final class PickerSettings {
         matchTolerance = config.get(
             Configuration.CATEGORY_GENERAL,
             "matchTolerance",
-            Tolerance.STANDARD.name(),
-            "Maximum Oklab distance for ColorPicker matches. EXACT: 0, CLOSE: 0.05, STANDARD: 0.10, WIDE: 0.20, ANY: unlimited.");
-        try {
-            tolerance = Tolerance.valueOf(matchTolerance.getString());
-        } catch (IllegalArgumentException invalid) {
-            tolerance = Tolerance.STANDARD;
-            matchTolerance.set(tolerance.name());
+            Integer.toString(ColorTolerance.STANDARD.percentage),
+            "Color match presets: 0 (Any), 80 (Wide), 85 (Relaxed), 90 (Standard), 95 (Close), "
+                + "98 (Very close), 100 (Exact).");
+        String savedTolerance = matchTolerance.getString();
+        colorTolerance = readColorTolerance(matchTolerance.getInt(-1), savedTolerance);
+        String percentage = Integer.toString(colorTolerance.percentage);
+        if (!percentage.equals(savedTolerance)) {
+            matchTolerance.set(percentage);
         }
         if (config.hasChanged()) {
             config.save();
@@ -101,7 +107,7 @@ public final class PickerSettings {
     }
 
     int filters() {
-        return filters;
+        return BlockColors.withExclusions(filters, excluded);
     }
 
     public boolean indexOnWorldJoin() {
@@ -109,23 +115,37 @@ public final class PickerSettings {
     }
 
     int pickerFilters() {
-        return (filters & ~TexturePattern.FILTERS) | pickerTextureType.bit;
+        return BlockColors.withExclusions((filters & ~TexturePattern.FILTERS) | pickerTextureType.bit, excluded);
     }
 
     TexturePattern pickerTextureType() {
         return pickerTextureType;
     }
 
-    Tolerance tolerance() {
-        return tolerance;
+    ColorTolerance colorTolerance() {
+        return colorTolerance;
     }
 
     PatternTolerance patternTolerance() {
         return patternTolerance;
     }
 
-    void toggleFilter(int filter) {
-        saveFilters(filters ^ filter);
+    FilterMode filterMode(int bit) {
+        return (filters & bit) != 0 ? FilterMode.ONLY : (excluded & bit) != 0 ? FilterMode.EXCLUDE : FilterMode.ANY;
+    }
+
+    int activeFilterCount() {
+        return Integer.bitCount((filters | excluded) & BlockColors.BLOCK_FILTERS);
+    }
+
+    void setFilterMode(int bit, FilterMode mode) {
+        int required = mode == FilterMode.ONLY ? filters | bit : filters & ~bit;
+        int rejected = mode == FilterMode.EXCLUDE ? excluded | bit : excluded & ~bit;
+        saveFilters(required, rejected);
+    }
+
+    void clearBlockFilters() {
+        saveFilters(filters & TexturePattern.FILTERS, 0);
     }
 
     TexturePattern pattern() {
@@ -135,7 +155,7 @@ public final class PickerSettings {
     void setPatternStep(int step) {
         int selected = (filters & ~TexturePattern.FILTERS) | PATTERN_STEPS[step].bit;
         if (selected != filters) {
-            saveFilters(selected);
+            saveFilters(selected, excluded);
         }
     }
 
@@ -148,19 +168,41 @@ public final class PickerSettings {
         }
     }
 
-    private void saveFilters(int selected) {
-        filters = selected;
+    private void saveFilters(int required, int rejected) {
+        if (filters == required && excluded == rejected) {
+            return;
+        }
+        filters = required;
+        excluded = rejected;
         enabledFilters.set(filters);
+        excludedFilters.set(excluded);
         config.save();
     }
 
-    void setToleranceStep(int step) {
-        Tolerance preset = TOLERANCE_STEPS[step];
-        if (tolerance == preset) {
+    enum FilterMode {
+
+        ANY("Any"),
+        ONLY("Only"),
+        EXCLUDE("Exclude");
+
+        final String label;
+
+        FilterMode(String label) {
+            this.label = label;
+        }
+
+        FilterMode inverted() {
+            return this == ONLY ? EXCLUDE : this == EXCLUDE ? ONLY : ANY;
+        }
+    }
+
+    void setColorToleranceStep(int step) {
+        ColorTolerance preset = COLOR_TOLERANCE_STEPS[step];
+        if (colorTolerance == preset) {
             return;
         }
-        tolerance = preset;
-        matchTolerance.set(tolerance.name());
+        colorTolerance = preset;
+        matchTolerance.set(Integer.toString(preset.percentage));
         config.save();
     }
 
@@ -174,19 +216,41 @@ public final class PickerSettings {
         config.save();
     }
 
-    enum Tolerance {
+    private static ColorTolerance readColorTolerance(int percentage, String value) {
+        if (percentage >= 0 && percentage <= 100) {
+            ColorTolerance nearest = ColorTolerance.ANY;
+            for (ColorTolerance preset : COLOR_TOLERANCE_STEPS) {
+                if (Math.abs(preset.percentage - percentage) < Math.abs(nearest.percentage - percentage)) {
+                    nearest = preset;
+                }
+            }
+            return nearest;
+        }
+        try {
+            return ColorTolerance.valueOf(value);
+        } catch (IllegalArgumentException invalid) {
+            return ColorTolerance.STANDARD;
+        }
+    }
 
-        ANY("Any", Double.POSITIVE_INFINITY),
-        WIDE("Wide", 0.20),
-        STANDARD("Standard", 0.10),
-        CLOSE("Close", 0.05),
-        EXACT("Strict", 0);
+    enum ColorTolerance {
+
+        ANY("Any", 0),
+        WIDE("Wide", 80),
+        RELAXED("Relaxed", 85),
+        STANDARD("Standard", 90),
+        CLOSE("Close", 95),
+        VERY_CLOSE("Very close", 98),
+        EXACT("Exact", 100);
 
         final String label;
+        final int percentage;
         final double distanceSquared;
 
-        Tolerance(String label, double distance) {
+        ColorTolerance(String label, int percentage) {
             this.label = label;
+            this.percentage = percentage;
+            double distance = percentage == 0 ? Double.POSITIVE_INFINITY : (100 - percentage) / 100.0;
             distanceSquared = distance * distance;
         }
     }
